@@ -45,7 +45,7 @@ async def _scrape_crawl4ai(url: str, max_depth: int = 1) -> Dict[str, Any]:
     Crawls a target website using Crawl4AI (Chromium/Patchright engine).
     Produces clean LLM-friendly markdown, metadata, contact emails, and crawls key subpages.
     """
-    from crawl4ai import AsyncWebCrawler, CrawlerRunConfig, CacheMode
+    from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig, CacheMode
 
     parsed = urlparse(url)
     domain = parsed.netloc.replace("www.", "")
@@ -69,7 +69,9 @@ async def _scrape_crawl4ai(url: str, max_depth: int = 1) -> Dict[str, Any]:
         page_timeout=15000,
     )
 
-    async with AsyncWebCrawler(verbose=False) as crawler:
+    # Use the installed Google Chrome (channel="chrome"), so no Playwright Chromium download is needed.
+    browser_config = BrowserConfig(browser_type="chromium", channel="chrome", headless=True)
+    async with AsyncWebCrawler(config=browser_config, verbose=False) as crawler:
         result = await crawler.arun(url=url, config=config)
 
         if not result.success:

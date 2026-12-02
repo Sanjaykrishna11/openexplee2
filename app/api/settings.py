@@ -27,6 +27,7 @@ PERSISTED_FIELDS = (
     "imap_user",
     "imap_password",
     "auto_reply_enabled",
+    "sellbird_campaign_id",
 )
 
 
@@ -38,6 +39,7 @@ class SettingsUpdate(BaseModel):
     imap_user: Optional[str] = None
     imap_password: Optional[str] = None
     auto_reply_enabled: Optional[bool] = None
+    sellbird_campaign_id: Optional[int] = None
     default_llm_provider: Optional[str] = None
     default_llm_model: Optional[str] = None
     gemini_api_key: Optional[str] = None

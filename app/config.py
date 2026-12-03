@@ -50,6 +50,10 @@ class Settings(BaseSettings):
     max_delay_seconds: int = 300
     # First emails stop when more than this share of the last 14 days of sends bounced.
     max_bounce_rate: float = 0.05
+    # Sends before this date do not count toward the hold. The sends of Nov 18-27 used a mailbox
+    # check that only looked for a mail server, and 50 of 92 bounced. That check was replaced.
+    # ponytail: one fixed date. Upgrade: per-inbox rates.
+    bounce_count_from: str = "2026-11-28"
     # Sellbird finds prospects; this app sends. The do-not-email lists sync on every tick.
     # Prospects are imported only when a campaign id is set here.
     sellbird_db_path: str = "~/IdeaProjects/harvey/data/sellbird.db"

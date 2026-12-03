@@ -106,6 +106,10 @@ async def check_send_guards():
     assert held and "5 of the last 20" in held, held
     res = await dispatch_campaign_batch(1, limit=5)
     assert res == {"dispatched": 0, "errors": [held]}, res
+    # Sends before bounce_count_from do not count
+    from app.config import settings
+    settings.bounce_count_from = "2999-01-01"
+    assert await bounce_rate_too_high() is None
 
 
 if __name__ == "__main__":

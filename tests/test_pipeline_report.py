@@ -4,6 +4,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -64,6 +65,21 @@ def seed(path):
                      "(2, 'inbound', 'not_interested', datetime('now', '-2 days'))")
         conn.execute("INSERT INTO messages (lead_id, direction, intent, created_at) VALUES "
                      "(1, 'outbound', NULL, datetime('now', '-2 days'))")
+        # Rows in ISO 'T' format, one minute OUTSIDE each window. None may be counted.
+        # Without datetime(), 'YYYY-MM-DDT...' sorts after 'YYYY-MM-DD ...' on the same date.
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        day_edge = (now - timedelta(days=1, minutes=1)).strftime("%Y-%m-%dT%H:%M:%S")
+        fortnight_edge = (now - timedelta(days=14, minutes=1)).strftime("%Y-%m-%dT%H:%M:%S")
+        conn.execute("INSERT INTO messages (lead_id, direction, intent, created_at) VALUES "
+                     "(1, 'outbound', NULL, ?)", (day_edge,))
+        conn.execute("INSERT INTO messages (lead_id, direction, intent, created_at) VALUES "
+                     "(2, 'inbound', 'interested', ?)", (day_edge,))
+        conn.execute("INSERT INTO suppression_list (value, reason, created_at) VALUES "
+                     "('bounce-edge@example.test', 'hard_bounce: relay log', ?)", (day_edge,))
+        conn.execute("INSERT INTO leads (email, status, verification_reason, created_at) VALUES "
+                     "('edge-sb@example.test', 'discovered', 'imported from Sellbird', ?)", (day_edge,))
+        conn.execute("INSERT INTO leads (email, status, sent_at) VALUES "
+                     "('edge-sent@example.test', 'bounced', ?)", (fortnight_edge,))
         conn.commit()
     finally:
         conn.close()

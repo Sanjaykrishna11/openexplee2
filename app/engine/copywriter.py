@@ -16,7 +16,9 @@ def resolve_spintax(text: str) -> str:
 def greeting_name(contact_name: Optional[str]) -> str:
     """The first name to greet, or "there" when discovery stored a placeholder and not a person."""
     words = (contact_name or "").split()
-    if not words or "/" in contact_name or any(w.lower() in ("none", "unknown", "null") for w in words):
+    # "Acme hiring team" and "Founder" name a role, not a person: "Hi Acme," reads as a mail merge.
+    not_a_person = ("none", "unknown", "null", "team", "hiring", "recruiting", "careers", "founder", "founders")
+    if not words or "/" in contact_name or any(w.lower() in not_a_person for w in words):
         return "there"
     return words[0]
 

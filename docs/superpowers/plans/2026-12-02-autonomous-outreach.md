@@ -86,6 +86,66 @@ Steps:
 5. Run all test scripts. All must exit 0. Commit with message
    `feat(replies): book the time a prospect proposes on Cal.com`.
 
+## Task 3: A read-only pipeline report for the daily agent
+
+The agentes sales agent runs this once a day on Thor and posts the output. It only reads the database.
+
+1. Create `scripts/pipeline_report.py` with exactly this content:
+
+```python
+"""Plain-text summary of outreach for the daily agent report. Opens the database read-only.
+
+Usage: venv/bin/python scripts/pipeline_report.py [path/to/openexplee.db]
+"""
+import sqlite3
+import sys
+
+MAX_BOUNCE_RATE = 0.05  # same as settings.max_bounce_rate
+DAY = "datetime('now', '-1 day')"
+
+
+def report(conn: sqlite3.Connection) -> str:
+    def one(sql: str) -> int:
+        return conn.execute(sql).fetchone()[0] or 0
+
+    sent, bounced = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(status = 'bounced'), 0) FROM leads "
+        "WHERE sent_at >= datetime('now', '-14 days')").fetchone()
+    rate = bounced / sent if sent else 0.0
+    held = sent >= 20 and rate > MAX_BOUNCE_RATE
+    replies = conn.execute(
+        f"SELECT COALESCE(intent, 'unknown'), COUNT(*) FROM messages "
+        f"WHERE direction = 'inbound' AND created_at >= {DAY} GROUP BY 1 ORDER BY 2 DESC").fetchall()
+    inboxes = conn.execute("SELECT email, status, sent_today, daily_quota FROM inboxes ORDER BY id").fetchall()
+    lines = [
+        f"Emails sent (24h): {one(f'SELECT COUNT(*) FROM messages WHERE direction = {chr(39)}outbound{chr(39)} AND created_at >= {DAY}')}",
+        "Replies (24h): " + (", ".join(f"{intent} {n}" for intent, n in replies) or "none"),
+        f"Meetings booked (all time): {one(\"SELECT COUNT(*) FROM leads WHERE reply_intent = 'meeting_booked'\")}",
+        f"Replies waiting for a person: {one(\"SELECT COUNT(*) FROM leads WHERE status = 'replied'\")}",
+        f"New bounces (24h): {one(f'SELECT COUNT(*) FROM suppression_list WHERE reason LIKE {chr(39)}hard_bounce%{chr(39)} AND created_at >= {DAY}')}",
+        f"Bounce rate (14 days): {bounced} of {sent} ({rate:.0%})" + (" - FIRST EMAILS ON HOLD" if held else ""),
+        f"Sellbird imports (24h): {one(f'SELECT COUNT(*) FROM leads WHERE verification_reason LIKE {chr(39)}%imported from Sellbird%{chr(39)} AND created_at >= {DAY}')}",
+        f"Ready to send: {one(\"SELECT COUNT(*) FROM leads WHERE status IN ('enriched', 'queued', 'discovered') AND verification_status IN ('verified', 'catch_all') AND TRIM(COALESCE(personalized_body, '')) != ''\")}",
+    ]
+    lines += [f"Inbox {email}: {status}, {today}/{quota} sent today" for email, status, today, quota in inboxes]
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    path = sys.argv[1] if len(sys.argv) > 1 else "data/openexplee.db"
+    print(report(sqlite3.connect(f"file:{path}?mode=ro", uri=True)))
+```
+
+2. Create `tests/test_pipeline_report.py`: build the schema with `app.database.init_db()` (as the other test
+   scripts do), insert rows that exercise each line (an outbound and an inbound message inside 24 hours, one
+   older than 24 hours, a `meeting_booked` lead, a `replied` lead, a `hard_bounce: relay log` suppression row,
+   20 sends in 14 days of which 2 bounced so the rate is 10% and the hold line shows, a Sellbird-imported lead,
+   a ready lead, an inbox), call `report()` on a connection to that database, and assert the exact expected
+   text of every line. Delete the rows it inserted in a `finally` block.
+3. If the code above fails on the real schema, fix the smallest thing and say so in the report.
+4. Run all test scripts. All must exit 0. Commit with message
+   `feat(report): a read-only pipeline summary for the daily agent report`.
+
 ## Controller operations (not code; done by the controller after the code tasks)
 
 1. Deploy the branch to Thor by rsync, excluding `data/`, `venv/`, `.sops.env`, `server.log`, `.git`. Restart

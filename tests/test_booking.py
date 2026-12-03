@@ -99,7 +99,7 @@ async def run():
     want = f"{local:%A, %b} {local.day} at 2:00 PM {local:%Z}"
     assert res["reply"].startswith(f"Hi Jane,\n\nBooked: {want}."), res["reply"]
     assert LINK in res["reply"]
-    assert replies.reply_is_safe(res["reply"], ["cal.viktron.ai", "cal.com"]), res["reply"]
+    assert replies.reply_is_safe(res["reply"], ["cal.viktron.ai"]), res["reply"]
 
     # time not open: no booking call, link reply
     cal = FakeCal([start + timedelta(hours=1)])
@@ -129,7 +129,75 @@ async def run():
     res = await draft(cal, {**interested, "intent": "question"})
     assert not cal.requests and not res.get("booked"), res
 
+    # placeholder contact name: attendee name is the email local part
+    cal = FakeCal([start])
+    await draft(cal, interested, lead(first_name=None, contact_name="Founder / Hiring Lead"))
+    assert json.loads(cal.posts()[0].content)["responses"]["name"] == "jane", cal.posts()
+    cal = FakeCal([start])
+    await draft(cal, interested, lead(last_name="Doe"))
+    assert json.loads(cal.posts()[0].content)["responses"]["name"] == "Jane Doe"
+
+    await check_handle_inbound(start, iso_local)
     print("ALL CHECKS PASSED!")
+
+
+async def check_handle_inbound(start, iso_local):
+    """handle_inbound end to end: real DB rows, mocked Cal.com, LLM and mail send."""
+    from app.database import get_db_connection, init_db
+    await init_db()
+    conn = await get_db_connection()
+    cur = await conn.execute(
+        "INSERT INTO inboxes (email, provider, smtp_host, smtp_user, smtp_password) "
+        "VALUES ('bk@booking-check.test', 'smtp', 'localhost', 'u', 'x')")
+    inbox_id = cur.lastrowid
+    cur = await conn.execute("INSERT INTO campaigns (name, icp_prompt) VALUES ('bk-check', 'x')")
+    campaign_id = cur.lastrowid
+    await conn.commit()
+    await conn.close()
+    old = (settings.auto_reply_enabled, settings.max_auto_replies_per_lead)
+
+    async def case(n, sent=0):
+        conn = await get_db_connection()
+        await conn.execute(
+            "INSERT INTO leads (campaign_id, email, first_name, status, sent_from_inbox, auto_replies_sent, "
+            "personalized_body) VALUES (?, ?, 'Jane', 'sent', 'bk@booking-check.test', ?, 'hi')",
+            (campaign_id, f"jane{n}@booking-check.test", sent))
+        await conn.commit()
+        await conn.close()
+        cal = FakeCal([start])
+        send = AsyncMock(return_value={"success": True})
+        llm = AsyncMock(return_value={"intent": "interested", "proposed_time": iso_local, "timezone": None})
+        with cal.patch(), patch.object(replies, "call_llm_json", llm), patch.object(replies, "send_single_email", send):
+            await replies.handle_inbound(f"jane{n}@booking-check.test", "Re: hi", "Thursday 2pm works")
+        conn = await get_db_connection()
+        cur = await conn.execute("SELECT reply_intent FROM leads WHERE email = ?", (f"jane{n}@booking-check.test",))
+        intent = (await cur.fetchone())["reply_intent"]
+        await conn.close()
+        return cal, send, intent
+
+    try:
+        cal, send, intent = await case(1)
+        assert len(cal.posts()) == 1 and intent == "meeting_booked", (len(cal.posts()), intent)
+        sent_body = send.await_args.args[3]  # the same real host list vetted this text
+        assert sent_body.startswith("Hi Jane,\n\nBooked:") and "Cal.com" not in sent_body, sent_body
+
+        settings.auto_reply_enabled = False
+        cal, send, intent = await case(2)
+        assert not cal.posts() and intent == "interested", (len(cal.posts()), intent)
+        settings.auto_reply_enabled = True
+
+        cal, send, intent = await case(3, sent=settings.max_auto_replies_per_lead)
+        assert not cal.posts() and intent == "interested", (len(cal.posts()), intent)
+    finally:
+        settings.auto_reply_enabled, settings.max_auto_replies_per_lead = old
+        conn = await get_db_connection()
+        await conn.execute("DELETE FROM messages WHERE lead_id IN (SELECT id FROM leads WHERE campaign_id = ?)", (campaign_id,))
+        await conn.execute("DELETE FROM leads WHERE campaign_id = ?", (campaign_id,))
+        await conn.execute("DELETE FROM campaigns WHERE id = ?", (campaign_id,))
+        await conn.execute("DELETE FROM inboxes WHERE id = ?", (inbox_id,))
+        await conn.execute("UPDATE campaigns SET hot_leads_count = (SELECT COUNT(*) FROM leads WHERE campaign_id = campaigns.id AND is_hot_lead = 1)")
+        await conn.commit()
+        await conn.close()
 
 
 if __name__ == "__main__":

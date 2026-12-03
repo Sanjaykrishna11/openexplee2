@@ -85,6 +85,17 @@ def booking_link(row: Dict[str, Any]) -> str:
     return settings.booking_url if link is None else link
 
 
+PLACEHOLDER_NAME_RE = re.compile(r"/|\b(lead|decision maker|founder|hiring)\b", re.I)
+
+
+def _attendee_name(lead: Dict[str, Any], address: str) -> str:
+    """First and last name, else a contact name that is not a role placeholder, else the address start."""
+    if lead.get("first_name"):
+        return f"{lead['first_name']} {lead.get('last_name') or ''}".strip()
+    contact = (lead.get("contact_name") or "").strip()
+    return contact if contact and not PLACEHOLDER_NAME_RE.search(contact) else address.split("@")[0]
+
+
 async def _try_book(lead: Dict[str, Any], link: str, result: Dict[str, Any]) -> Optional[Tuple[str, str]]:
     """Books the slot the prospect named when it is open and 2 hours to 14 days ahead.
     Returns (uid, shown time), or None to fall back to the link reply."""
@@ -106,9 +117,8 @@ async def _try_book(lead: Dict[str, Any], link: str, result: Dict[str, Any]) -> 
         link, start - timedelta(minutes=1), start + timedelta(minutes=settings.booking_length_minutes))
     if start not in slots:
         return None
-    email = lead.get("email") or ""
-    name = lead.get("contact_name") or lead.get("first_name") or email.split("@")[0]
-    uid = await book(link, start, name, email, zone.key)
+    address = lead.get("email") or ""
+    uid = await book(link, start, _attendee_name(lead, address), address, zone.key)
     if not uid:
         return None
     hour = local.hour % 12 or 12
@@ -116,7 +126,7 @@ async def _try_book(lead: Dict[str, Any], link: str, result: Dict[str, Any]) -> 
     return uid, when
 
 
-async def _draft_reply(lead: Dict[str, Any], text: str) -> Dict[str, Any]:
+async def _draft_reply(lead: Dict[str, Any], text: str, allow_booking: bool = True) -> Dict[str, Any]:
     today = datetime.now(ZoneInfo(settings.booking_timezone)).strftime("%Y-%m-%d (%A)")
     prompt = f"""You classify a reply to a B2B cold email. Return JSON only:
 {{"intent": "interested|question|not_now|not_interested|wrong_person|other",
@@ -143,12 +153,12 @@ OUR EMAIL: {(lead.get('personalized_body') or '')[:1200]}
     # the campaign text does not contain. Upgrade: model-written answers once a model passes that test.
     link = booking_link(lead)
     greeting = f"Hi {lead.get('first_name') or 'there'},\n\n"
-    if intent == "interested":
+    if intent == "interested" and allow_booking:
         booked = await _try_book(lead, link, result)
         if booked:
             uid, when = booked
             return {"intent": intent, "booked": uid, "reply": (
-                f"{greeting}Booked: {when}. A calendar invite from Cal.com is on its way. "
+                f"{greeting}Booked: {when}. A calendar invite is on its way. "
                 f"If that time stops working, pick another here: {link}")}
     ask = f"Pick any slot here: {link}" if link else "Which two times suit you this week?"
     return {"intent": intent, "reply": f"{greeting}Thanks for the reply. A short call is the best place to cover that properly. {ask}"}
@@ -195,8 +205,26 @@ async def handle_inbound(
         new_text = strip_quoted(text)
         intent = "opt_out" if unsubscribe_address else classify_by_rules(subject, new_text, auto_submitted)
         reply, booked = "", None
+        can_reply = (
+            settings.auto_reply_enabled
+            and (lead.get("auto_replies_sent") or 0) < settings.max_auto_replies_per_lead
+        )
+        inbox, hosts = None, []
+        if can_reply:
+            cur = await conn.execute(
+                "SELECT * FROM inboxes WHERE status = 'active' ORDER BY (email = ?) DESC, id ASC LIMIT 1",
+                (lead.get("sent_from_inbox") or "",),
+            )
+            row = await cur.fetchone()
+            inbox = dict(row) if row else None
+            hosts = [
+                urlparse(booking_link(lead)).hostname or "",
+                (inbox or {}).get("email", "@").split("@")[-1],
+                lead.get("company_domain") or "",
+            ]
         if intent is None and new_text:
-            drafted = await _draft_reply(lead, new_text)
+            # A Cal.com invite is mail to the prospect, so booking obeys the same guards as the reply.
+            drafted = await _draft_reply(lead, new_text, allow_booking=bool(inbox))
             intent, reply, booked = drafted["intent"], drafted["reply"], drafted.get("booked")
         intent = intent or "unknown"  # no body to read (subject-only webhook)
         if intent == "not_interested":
@@ -217,10 +245,11 @@ async def handle_inbound(
         # complaint stays 'replied' so a person reads it; nothing more is ever sent either way.
         status = "opted_out" if intent == "opt_out" else "replied"
         hot = 1 if intent in REPLY_INTENTS or intent == "unknown" else 0
+        reply_ok = bool(inbox) and reply_is_safe(reply, hosts)
         await conn.execute(
             "UPDATE leads SET status = ?, is_hot_lead = ?, reply_intent = ?, next_followup_at = NULL "
             "WHERE LOWER(email) = ?",
-            (status, hot, "meeting_booked" if booked else intent, sender),
+            (status, hot, "meeting_booked" if booked and reply_ok else intent, sender),
         )
         await conn.execute(
             "UPDATE campaigns SET hot_leads_count = "
@@ -229,25 +258,8 @@ async def handle_inbound(
         await conn.commit()
 
         action = "opted_out" if intent == "opt_out" else "needs_human"
-        can_reply = (
-            settings.auto_reply_enabled
-            and intent in REPLY_INTENTS
-            and (lead.get("auto_replies_sent") or 0) < settings.max_auto_replies_per_lead
-        )
-        if can_reply:
-            cur = await conn.execute(
-                "SELECT * FROM inboxes WHERE status = 'active' ORDER BY (email = ?) DESC, id ASC LIMIT 1",
-                (lead.get("sent_from_inbox") or "",),
-            )
-            row = await cur.fetchone()
-            inbox = dict(row) if row else None
-            hosts = [
-                urlparse(booking_link(lead)).hostname or "",
-                (inbox or {}).get("email", "@").split("@")[-1],
-                lead.get("company_domain") or "",
-                "cal.com" if booked else "",  # the booked reply names Cal.com
-            ]
-            if inbox and reply_is_safe(reply, hosts):
+        if can_reply and intent in REPLY_INTENTS:
+            if reply_ok:
                 body = f"{reply}\n\n{_sign_off(lead.get('personalized_body') or '', inbox)}".strip()
                 orig = lead.get("personalized_subject") or subject or "quick question"
                 res = await send_single_email(

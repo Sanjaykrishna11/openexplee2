@@ -3,8 +3,8 @@
 1. Do-not-email lists are copied both ways, so an address that bounced or opted out
    in one tool is never emailed by the other.
 2. With a campaign id, Sellbird's named prospects become leads in that OpenExplee campaign.
-   They arrive as 'unverified'. OpenExplee asks the mail server about each mailbox and
-   writes the email before anything is sent, so Sellbird's guessed addresses are safe to import.
+   An address that Sellbird's verifier confirmed arrives as 'verified'. Every other address
+   arrives as 'unverified': OpenExplee asks the mail server about the mailbox before it sends.
 
 The scheduler runs this on every tick. By hand, it is a dry run unless --apply is given:
 
@@ -69,10 +69,10 @@ def sync(oe: sqlite3.Connection, sb: sqlite3.Connection, campaign_id: Optional[i
     # Named people only. A general inbox (info@, support@) is not a person to write to,
     # and Sellbird's 'invalid' addresses stay behind.
     prospects = sb.execute(
-        "SELECT first_name, last_name, title, email, company FROM prospects "
+        "SELECT first_name, last_name, title, email, company, email_status FROM prospects "
         "WHERE email != '' AND email_status != 'invalid' AND status = 'new' AND source != 'company_inbox'"
     ).fetchall()
-    for first, last, title, email, company in prospects:
+    for first, last, title, email, company, email_status in prospects:
         if not is_valid_person_name(first, last):
             continue
         email = email.strip().lower()
@@ -84,11 +84,15 @@ def sync(oe: sqlite3.Connection, sb: sqlite3.Connection, campaign_id: Optional[i
         ).fetchone()
         if blocked:
             continue
+        # Sellbird marks 'verified' only on a verifier's answer. It marks a catch-all domain 'risky'.
+        confirmed = email_status == "verified"
         oe.execute(
             "INSERT INTO leads (campaign_id, company_name, company_domain, contact_name, first_name, "
             "last_name, job_title, email, verification_status, verification_reason, status) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unverified', ?, 'discovered')",
-            (campaign_id, company or domain, domain, f"{first} {last}".strip(), first, last, title, email, IMPORT_MARKER),
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'discovered')",
+            (campaign_id, company or domain, domain, f"{first} {last}".strip(), first, last, title, email,
+             "verified" if confirmed else "unverified",
+             f"{IMPORT_MARKER}; Sellbird's verifier confirmed the mailbox" if confirmed else IMPORT_MARKER),
         )
         done["leads_imported"] += 1
     return done

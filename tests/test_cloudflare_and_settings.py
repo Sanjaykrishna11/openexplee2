@@ -210,6 +210,35 @@ async def run_checks():
         await conn.commit()
         await conn.close()
 
+    # 13. C2: a Sellbird lead whose first check is inconclusive keeps the marker, so a later catch_all stays risky
+    conn = await get_db_connection()
+    cur = await conn.execute("INSERT INTO campaigns (name, icp_prompt) VALUES ('marker-check', 'x')")
+    marker_campaign = cur.lastrowid
+    await conn.execute(
+        "INSERT INTO leads (campaign_id, email, status, verification_status, verification_reason) "
+        "VALUES (?, 'm@catchall.test', 'discovered', 'unverified', 'imported from Sellbird')", (marker_campaign,))
+    await conn.commit()
+    await conn.close()
+    try:
+        unsure = {"status": "risky", "details": "Mailbox not checked: server did not answer."}
+        catch_all = {"status": "catch_all", "details": "Domain accepts every address."}
+        draft = {"subject": "s", "body": "b"}
+        for answer in (unsure, catch_all):
+            with patch("app.engine.scheduler.verify_email_smtp", new=AsyncMock(return_value=answer)), \
+                 patch("app.engine.scheduler.generate_cold_email", new=AsyncMock(return_value=draft)):
+                await prepare_pending_leads(limit=10)
+        conn = await get_db_connection()
+        cur = await conn.execute("SELECT verification_status, personalized_body FROM leads WHERE campaign_id = ?", (marker_campaign,))
+        row = dict(await cur.fetchone())
+        await conn.close()
+        assert row["verification_status"] == "risky" and not (row["personalized_body"] or "").strip(), row
+    finally:
+        conn = await get_db_connection()
+        await conn.execute("DELETE FROM leads WHERE campaign_id = ?", (marker_campaign,))
+        await conn.execute("DELETE FROM campaigns WHERE id = ?", (marker_campaign,))
+        await conn.commit()
+        await conn.close()
+
     print("ALL CHECKS PASSED!")
 
 

@@ -21,6 +21,7 @@ from app.config import settings
 from app.engine.verifier import is_valid_person_name
 
 SOURCE = "openexplee"
+IMPORT_MARKER = "imported from Sellbird"  # in verification_reason of every imported lead
 
 
 def _sellbird_reason(reason: str) -> str:
@@ -86,8 +87,8 @@ def sync(oe: sqlite3.Connection, sb: sqlite3.Connection, campaign_id: Optional[i
         oe.execute(
             "INSERT INTO leads (campaign_id, company_name, company_domain, contact_name, first_name, "
             "last_name, job_title, email, verification_status, verification_reason, status) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unverified', 'imported from Sellbird', 'discovered')",
-            (campaign_id, company or domain, domain, f"{first} {last}".strip(), first, last, title, email),
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unverified', ?, 'discovered')",
+            (campaign_id, company or domain, domain, f"{first} {last}".strip(), first, last, title, email, IMPORT_MARKER),
         )
         done["leads_imported"] += 1
     return done

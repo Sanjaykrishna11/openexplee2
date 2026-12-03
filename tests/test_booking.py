@@ -137,6 +137,31 @@ async def run():
     await draft(cal, interested, lead(last_name="Doe"))
     assert json.loads(cal.posts()[0].content)["responses"]["name"] == "Jane Doe"
 
+    # C1: an abbreviation or unknown zone never books; the link reply goes out
+    for bad_tz in ("PST", "EST", "IST", "Mars/Olympus"):
+        cal = FakeCal([start])
+        res = await draft(cal, {**interested, "timezone": bad_tz})
+        assert not cal.posts() and not res.get("booked") and "Pick any slot here" in res["reply"], (bad_tz, res)
+    # C1: a real IANA zone books at the right UTC moment
+    la = ZoneInfo("America/Los_Angeles")
+    la_local = (datetime.now(la) + timedelta(days=3)).replace(hour=14, minute=0, second=0, microsecond=0)
+    la_start = la_local.astimezone(timezone.utc)
+    cal = FakeCal([la_start])
+    res = await draft(cal, {**interested, "proposed_time": la_local.strftime("%Y-%m-%dT%H:%M"),
+                            "timezone": "America/Los_Angeles"})
+    assert res.get("booked") == "abc123", res
+    assert json.loads(cal.posts()[0].content)["start"] == la_start.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    # I3: an out-of-range year does not raise
+    cal = FakeCal([start])
+    res = await draft(cal, {**interested, "proposed_time": "9999-12-31T23:00"})
+    assert not cal.posts() and "Pick any slot here" in res["reply"], res
+
+    # M3: seconds are accepted
+    cal = FakeCal([start])
+    res = await draft(cal, {**interested, "proposed_time": iso_local + ":00"})
+    assert res.get("booked") == "abc123", res
+
     await check_handle_inbound(start, iso_local)
     print("ALL CHECKS PASSED!")
 
@@ -156,12 +181,15 @@ async def check_handle_inbound(start, iso_local):
     await conn.close()
     old = (settings.auto_reply_enabled, settings.max_auto_replies_per_lead)
 
-    async def case(n, sent=0):
+    async def case(n, sent=0, prior=None, suppress=None):
         conn = await get_db_connection()
         await conn.execute(
             "INSERT INTO leads (campaign_id, email, first_name, status, sent_from_inbox, auto_replies_sent, "
-            "personalized_body) VALUES (?, ?, 'Jane', 'sent', 'bk@booking-check.test', ?, 'hi')",
-            (campaign_id, f"jane{n}@booking-check.test", sent))
+            "personalized_body, reply_intent) VALUES (?, ?, 'Jane', 'sent', 'bk@booking-check.test', ?, 'hi', ?)",
+            (campaign_id, f"jane{n}@booking-check.test", sent, prior))
+        if suppress:
+            await conn.execute("INSERT OR IGNORE INTO suppression_list (entry_type, value, reason) "
+                               "VALUES ('email', ?, 'bk-check')", (suppress.format(n=n),))
         await conn.commit()
         await conn.close()
         cal = FakeCal([start])
@@ -188,12 +216,24 @@ async def check_handle_inbound(start, iso_local):
 
         cal, send, intent = await case(3, sent=settings.max_auto_replies_per_lead)
         assert not cal.posts() and intent == "interested", (len(cal.posts()), intent)
+
+        # I1: a second time request after a booking books nothing, sends nothing, keeps the state
+        cal, send, intent = await case(4, prior="meeting_booked")
+        assert not cal.posts() and not send.await_count and intent == "meeting_booked", (
+            len(cal.posts()), send.await_count, intent)
+
+        # I2: a suppressed sender (or sender domain) gets no booking
+        cal, send, intent = await case(5, suppress="jane{n}@booking-check.test")
+        assert not cal.posts(), len(cal.posts())
+        cal, send, intent = await case(6, suppress="booking-check.test")
+        assert not cal.posts(), len(cal.posts())
     finally:
         settings.auto_reply_enabled, settings.max_auto_replies_per_lead = old
         conn = await get_db_connection()
         await conn.execute("DELETE FROM messages WHERE lead_id IN (SELECT id FROM leads WHERE campaign_id = ?)", (campaign_id,))
         await conn.execute("DELETE FROM leads WHERE campaign_id = ?", (campaign_id,))
         await conn.execute("DELETE FROM campaigns WHERE id = ?", (campaign_id,))
+        await conn.execute("DELETE FROM suppression_list WHERE reason = 'bk-check'")
         await conn.execute("DELETE FROM inboxes WHERE id = ?", (inbox_id,))
         await conn.execute("UPDATE campaigns SET hot_leads_count = (SELECT COUNT(*) FROM leads WHERE campaign_id = campaigns.id AND is_hot_lead = 1)")
         await conn.commit()

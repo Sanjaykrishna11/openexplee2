@@ -14,7 +14,7 @@ from app.config import settings
 from app.database import get_db_connection
 from app.engine.booking import book, open_slots
 from app.engine.llm import call_llm_json
-from app.engine.sequencer import send_single_email
+from app.engine.sequencer import _is_suppressed, send_single_email
 
 OPT_OUT_RE = re.compile(
     r"\b(unsubscribe|remove me|opt[ -]?out|take me off|"
@@ -98,16 +98,33 @@ def _attendee_name(lead: Dict[str, Any], address: str) -> str:
 
 async def _try_book(lead: Dict[str, Any], link: str, result: Dict[str, Any]) -> Optional[Tuple[str, str]]:
     """Books the slot the prospect named when it is open and 2 hours to 14 days ahead.
-    Returns (uid, shown time), or None to fall back to the link reply."""
+    Returns (uid, shown time), or None on any error, so the link reply goes out instead."""
+    try:
+        return await _book_slot(lead, link, result)
+    except Exception as exc:
+        print(f"[Replies] Booking attempt failed, sending the link reply: {exc!r}")
+        return None
+
+
+async def _book_slot(lead: Dict[str, Any], link: str, result: Dict[str, Any]) -> Optional[Tuple[str, str]]:
     if not link or link != settings.booking_url:
         return None
+    named = str(result.get("timezone") or "").strip()
     try:
-        zone = ZoneInfo(str(result.get("timezone") or settings.booking_timezone))
+        # A named zone must be a full IANA name. "PST" or "IST" is ambiguous, so it never books.
+        if named and "/" not in named:
+            return None
+        zone = ZoneInfo(named or settings.booking_timezone)
     except Exception:
-        zone = ZoneInfo(settings.booking_timezone)
-    try:
-        local = datetime.strptime(str(result.get("proposed_time")), "%Y-%m-%dT%H:%M").replace(tzinfo=zone)
-    except ValueError:
+        return None
+    local = None
+    for fmt in ("%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            local = datetime.strptime(str(result.get("proposed_time")), fmt).replace(tzinfo=zone)
+            break
+        except ValueError:
+            pass
+    if local is None:
         return None
     start = local.astimezone(timezone.utc)
     now = datetime.now(timezone.utc)
@@ -207,6 +224,7 @@ async def handle_inbound(
         reply, booked = "", None
         can_reply = (
             settings.auto_reply_enabled
+            and lead.get("reply_intent") != "meeting_booked"  # already booked: a person reads the rest
             and (lead.get("auto_replies_sent") or 0) < settings.max_auto_replies_per_lead
         )
         inbox, hosts = None, []
@@ -224,7 +242,7 @@ async def handle_inbound(
             ]
         if intent is None and new_text:
             # A Cal.com invite is mail to the prospect, so booking obeys the same guards as the reply.
-            drafted = await _draft_reply(lead, new_text, allow_booking=bool(inbox))
+            drafted = await _draft_reply(lead, new_text, allow_booking=bool(inbox) and not await _is_suppressed(sender))
             intent, reply, booked = drafted["intent"], drafted["reply"], drafted.get("booked")
         intent = intent or "unknown"  # no body to read (subject-only webhook)
         if intent == "not_interested":
@@ -249,7 +267,8 @@ async def handle_inbound(
         await conn.execute(
             "UPDATE leads SET status = ?, is_hot_lead = ?, reply_intent = ?, next_followup_at = NULL "
             "WHERE LOWER(email) = ?",
-            (status, hot, "meeting_booked" if booked and reply_ok else intent, sender),
+            (status, hot, "meeting_booked" if booked and reply_ok or (
+                lead.get("reply_intent") == "meeting_booked" and intent in REPLY_INTENTS) else intent, sender),
         )
         await conn.execute(
             "UPDATE campaigns SET hot_leads_count = "

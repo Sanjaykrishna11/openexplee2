@@ -5,7 +5,7 @@ from app.database import get_db_connection
 from app.engine.sequencer import dispatch_campaign_batch, get_next_available_inbox, send_single_email
 from app.engine.replies import booking_link, poll_replies, sync_relay_bounces
 from app.engine.copywriter import generate_cold_email, greeting_name
-from app.engine.sellbird_link import run_sync
+from app.engine.sellbird_link import IMPORT_MARKER, run_sync
 from app.engine.verifier import verify_email_smtp
 
 
@@ -142,6 +142,13 @@ async def prepare_pending_leads(limit: int = 3) -> int:
         if status not in ("verified", "catch_all"):
             checked = await verify_email_smtp(lead["email"])
             status, reason = checked["status"], checked["details"]
+            # Sellbird guesses name patterns. A catch-all domain accepts every guess, so its
+            # answer proves nothing. A published address at a catch-all domain stays sendable.
+            from_sellbird = IMPORT_MARKER in (lead["verification_reason"] or "")
+            if status == "catch_all" and from_sellbird:
+                status, reason = "risky", "Sellbird guessed this address and the domain accepts every address, so it is not confirmed."
+            if from_sellbird and IMPORT_MARKER not in reason:
+                reason = f"{IMPORT_MARKER}; {reason}"  # a later check must still see where the address came from
         subject, body = lead.get("personalized_subject"), lead.get("personalized_body")
         if status in ("verified", "catch_all") and not (body or "").strip():
             draft = await generate_cold_email(

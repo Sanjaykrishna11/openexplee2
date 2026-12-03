@@ -62,10 +62,10 @@ def check_link():
     # Sellbird's opt-out reaches OpenExplee, and nothing is echoed back
     assert oe.execute("SELECT reason FROM suppression_list WHERE value='optout@sb.test'").fetchone() == ("sellbird: opted_out",)
     assert not oe.execute("SELECT 1 FROM suppression_list WHERE value='old@sync.test'").fetchone()
-    # Named, new, unblocked people come over, guessed or not, and none can be sent yet
+    # Named, new, unblocked people come over. Only the address Sellbird's verifier confirmed is sendable
     imported = oe.execute(
         "SELECT email, verification_status, status FROM leads WHERE verification_reason IS NOT NULL ORDER BY email").fetchall()
-    assert imported == [("ana@good.test", "unverified", "discovered"),
+    assert imported == [("ana@good.test", "verified", "discovered"),
                         ("bo@guess.test", "unverified", "discovered")], imported
     # A second run changes nothing
     again = sync(oe, sb, campaign_id=4)

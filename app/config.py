@@ -35,6 +35,10 @@ class Settings(BaseSettings):
 
     # Booking Link (Self-Hosted Cal.com on VPS)
     booking_url: str = "https://cal.viktron.ai/vikash/15min"
+    # Event type 1 on that instance. Booking by the app works only for booking_url.
+    booking_event_type_id: int = 1
+    booking_length_minutes: int = 15
+    booking_timezone: str = "America/New_York"
 
     # Search & Enrichment
     serper_api_key: Optional[str] = None

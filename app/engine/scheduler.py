@@ -142,6 +142,10 @@ async def prepare_pending_leads(limit: int = 3) -> int:
         if status not in ("verified", "catch_all"):
             checked = await verify_email_smtp(lead["email"])
             status, reason = checked["status"], checked["details"]
+            # Sellbird guesses name patterns. A catch-all domain accepts every guess, so its
+            # answer proves nothing. A published address at a catch-all domain stays sendable.
+            if status == "catch_all" and "imported from Sellbird" in (lead["verification_reason"] or ""):
+                status, reason = "risky", "Sellbird guessed this address and the domain accepts every address, so it is not confirmed."
         subject, body = lead.get("personalized_subject"), lead.get("personalized_body")
         if status in ("verified", "catch_all") and not (body or "").strip():
             draft = await generate_cold_email(

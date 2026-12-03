@@ -9,7 +9,7 @@ from app.api.mcp import MCP_TOOLS
 from app.config import settings
 from app.engine.sequencer import send_single_email
 from app.engine.verifier import enrich_person_email
-from app.engine.scheduler import reset_daily_inbox_quotas, process_due_followups, send_first_emails
+from app.engine.scheduler import reset_daily_inbox_quotas, process_due_followups, send_first_emails, prepare_pending_leads
 from app.engine.llm import _extract_json_blob
 from app.engine.copywriter import generate_cold_email
 
@@ -176,6 +176,37 @@ async def run_checks():
         settings.postal_address, settings.imap_host, settings.imap_user, settings.imap_password = saved
         conn = await get_db_connection()
         await conn.execute("DELETE FROM campaigns WHERE name LIKE 'auto-check%'")
+        await conn.commit()
+        await conn.close()
+
+    # 12. A Sellbird guess at a catch-all domain is not sendable. A published address there is.
+    conn = await get_db_connection()
+    cur = await conn.execute("INSERT INTO campaigns (name, icp_prompt) VALUES ('guess-check', 'x')")
+    guess_campaign = cur.lastrowid
+    for email, reason in (("guess@catchall.test", "imported from Sellbird"), ("published@catchall.test", "Hiring inbox published on a page")):
+        await conn.execute(
+            "INSERT INTO leads (campaign_id, email, status, verification_status, verification_reason) "
+            "VALUES (?, ?, 'discovered', 'unverified', ?)", (guess_campaign, email, reason))
+    await conn.commit()
+    await conn.close()
+    try:
+        catch_all = {"status": "catch_all", "details": "Domain accepts every address."}
+        draft = {"subject": "s", "body": "b"}
+        with patch("app.engine.scheduler.verify_email_smtp", new=AsyncMock(return_value=catch_all)), \
+             patch("app.engine.scheduler.generate_cold_email", new=AsyncMock(return_value=draft)):
+            await prepare_pending_leads(limit=10)
+        conn = await get_db_connection()
+        cur = await conn.execute("SELECT email, verification_status, personalized_body FROM leads WHERE campaign_id = ?", (guess_campaign,))
+        rows = {r["email"]: dict(r) for r in await cur.fetchall()}
+        await conn.close()
+        got = {email: row["verification_status"] for email, row in rows.items()}
+        assert got == {"guess@catchall.test": "risky", "published@catchall.test": "catch_all"}, got
+        assert rows["published@catchall.test"]["personalized_body"] == "b", rows
+        assert not (rows["guess@catchall.test"]["personalized_body"] or "").strip(), rows
+    finally:
+        conn = await get_db_connection()
+        await conn.execute("DELETE FROM leads WHERE campaign_id = ?", (guess_campaign,))
+        await conn.execute("DELETE FROM campaigns WHERE id = ?", (guess_campaign,))
         await conn.commit()
         await conn.close()
 

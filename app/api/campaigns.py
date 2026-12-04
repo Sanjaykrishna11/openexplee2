@@ -205,7 +205,8 @@ async def run_discovery_task(
 async def list_campaigns():
     conn = await get_db_connection()
     cursor = await conn.execute("""
-        SELECT c.*, 
+        SELECT c.*,
+            (SELECT i.email FROM inboxes i WHERE i.id = c.inbox_id) as inbox_email,
             (SELECT COUNT(*) FROM leads l WHERE l.campaign_id = c.id AND l.verification_status IN ('verified', 'catch_all')) as verified_count,
             (SELECT COUNT(*) FROM leads l WHERE l.campaign_id = c.id AND l.status = 'sent') as sent_leads_count,
             (SELECT COUNT(*) FROM leads l WHERE l.campaign_id = c.id AND l.status IN ('enriched', 'queued', 'discovered') AND l.verification_status IN ('verified', 'catch_all') AND l.email IS NOT NULL AND l.email != '') as ready_leads_count
@@ -392,6 +393,25 @@ async def launch_campaign(campaign_id: int, background_tasks: BackgroundTasks):
         "message": f"Started dispatching {sendable} emails in the background!",
         "queue_count": sendable
     }
+
+
+class CampaignUpdate(BaseModel):
+    auto_send: bool
+
+
+@router.patch("/{campaign_id}")
+async def update_campaign(campaign_id: int, req: CampaignUpdate):
+    """The Auto-send switch. Off: the scheduler sends no first email; "Send Batch" still works."""
+    conn = await get_db_connection()
+    try:
+        cur = await conn.execute(
+            "UPDATE campaigns SET auto_send = ? WHERE id = ?", (int(req.auto_send), campaign_id))
+        await conn.commit()
+    finally:
+        await conn.close()
+    if not cur.rowcount:
+        raise HTTPException(status_code=404, detail=f"No campaign {campaign_id}")
+    return {"id": campaign_id, "auto_send": req.auto_send}
 
 
 @router.delete("/{campaign_id}")

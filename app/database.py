@@ -133,6 +133,7 @@ async def init_db():
             ("campaigns", "booking_url", "TEXT"),
             ("campaigns", "hot_leads_count", "INTEGER DEFAULT 0"),
             ("campaigns", "workspace", "TEXT DEFAULT 'Viktron.ai'"),
+            ("campaigns", "auto_send", "INTEGER DEFAULT 1"),
             ("leads", "is_hot_lead", "BOOLEAN DEFAULT 0"),
             ("leads", "followup_step", "INTEGER DEFAULT 0"),
             ("leads", "next_followup_at", "TIMESTAMP"),
@@ -144,7 +145,10 @@ async def init_db():
             try:
                 await db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_type};")
             except Exception:
-                pass
+                continue
+            if col == "auto_send":
+                # Before this column, "(drafts)" in the name kept a campaign manual. Keep that choice.
+                await db.execute("UPDATE campaigns SET auto_send = 0 WHERE name LIKE '%(drafts)%'")
 
         # A discovery task dies with the server. On start, nothing can still be discovering.
         await db.execute("UPDATE campaigns SET status = 'error' WHERE status = 'discovering'")

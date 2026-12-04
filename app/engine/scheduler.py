@@ -100,11 +100,8 @@ async def send_first_emails() -> int:
         return 0
     conn = await get_db_connection()
     try:
-        # ponytail: a campaign stays manual if its name contains "(drafts)".
-        # Upgrade: an auto_send column on campaigns, set from the dashboard.
-        cur = await conn.execute(
-            "SELECT id FROM campaigns WHERE status = 'ready' AND name NOT LIKE '%(drafts)%'"
-        )
+        # auto_send is the Auto-send switch on the campaign card in the dashboard.
+        cur = await conn.execute("SELECT id FROM campaigns WHERE status = 'ready' AND auto_send = 1")
         campaign_ids = [r["id"] for r in await cur.fetchall()]
     finally:
         await conn.close()

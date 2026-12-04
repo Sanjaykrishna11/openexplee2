@@ -329,6 +329,18 @@
         </form>
       </div>
 
+      <!-- Sellbird lead finder: what it found and where its contacts go -->
+      <div class="glass-panel p-6 rounded-2xl">
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <h3 class="text-base font-bold text-white">Sellbird lead finder</h3>
+          <button onclick="syncSellbird()" id="sellbird-sync-btn"
+            class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-indigo-300 border border-slate-700 rounded-lg text-xs font-semibold flex items-center gap-1 transition">
+            <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> Sync now
+          </button>
+        </div>
+        <div id="sellbird-panel" class="text-xs text-slate-400">Loading Sellbird status...</div>
+      </div>
+
       <!-- Existing Campaigns List -->
       <div class="glass-panel p-6 rounded-2xl">
         <h3 class="text-base font-bold text-white mb-4">All Campaigns</h3>
@@ -1223,9 +1235,94 @@
       }
     }
 
+    function esc(v) {
+      return String(v ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+    }
+
+    function renderSellbird(sb, camps) {
+      const panel = document.getElementById('sellbird-panel');
+      if (!sb) {
+        panel.innerHTML = `<p class="text-rose-400">Sellbird status could not be loaded. Reload the page to try again.</p>`;
+        return;
+      }
+      if (!sb.installed) {
+        panel.innerHTML = `<p>Sellbird's database was not found on this machine, so no contacts come from Sellbird. Campaign discovery still works.</p>`;
+        return;
+      }
+      const tile = (label, value, color = 'text-white') => `
+        <div class="p-3 rounded-xl bg-slate-900 border border-slate-800">
+          <div class="text-[11px] uppercase tracking-wide text-slate-500">${label}</div>
+          <div class="text-lg font-bold ${color}">${value ?? 0}</div>
+        </div>`;
+      const im = sb.imported || {};
+      const options = [`<option value="0" ${!sb.campaign_id ? 'selected' : ''}>Off: import no contacts</option>`]
+        .concat(camps.map(c => `<option value="${c.id}" ${c.id === sb.campaign_id ? 'selected' : ''}>${esc(c.name)}</option>`)).join('');
+      panel.innerHTML = `
+        ${sb.error ? `<p class="text-rose-400 mb-3">${esc(sb.error)}</p>` : ''}
+        <p class="mb-2 font-semibold text-slate-300">Found by Sellbird</p>
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          ${tile('Companies', sb.companies)}
+          ${tile('Contacts', sb.prospects)}
+          ${tile('Added in 24 hours', sb.added_24h, 'text-sky-400')}
+          ${tile('Named people', sb.named_people)}
+        </div>
+        <p class="mt-1 text-slate-500">Only named people are imported. Last contact added: ${esc(sb.last_added_at || 'none yet')} UTC.</p>
+        <p class="mt-4 mb-2 font-semibold text-slate-300">Sellbird contacts inside openExplee</p>
+        <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
+          ${tile('Emailed', im.sent, 'text-emerald-400')}
+          ${tile('Ready to send', im.ready, 'text-emerald-400')}
+          ${tile('Mailbox not checked yet', im.unchecked, 'text-sky-400')}
+          ${tile('Failed mailbox check', im.rejected, 'text-amber-400')}
+          ${tile('Bounced', im.bounced, 'text-rose-400')}
+        </div>
+        <label class="mt-4 flex flex-wrap items-center gap-2 text-slate-300">
+          <span>New Sellbird contacts go to campaign</span>
+          <select onchange="setSellbirdCampaign(this.value)"
+            class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-400">${options}</select>
+        </label>`;
+    }
+
+    async function setSellbirdCampaign(id) {
+      const res = await fetch('/api/settings', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sellbird_campaign_id: Number(id) })
+      });
+      showToast(res.ok ? (Number(id) ? 'Sellbird contacts now go to this campaign' : 'Sellbird import is off')
+        : 'The change was not saved', res.ok ? 'success' : 'error');
+      loadCampaigns();
+    }
+
+    async function syncSellbird() {
+      const btn = document.getElementById('sellbird-sync-btn');
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/sellbird/sync', { method: 'POST' });
+        const data = await res.json();
+        showToast(res.ok ? `Sync done: ${data.leads_imported} new contact(s) imported` : (data.detail || 'Sync failed'),
+          res.ok ? 'success' : 'error');
+      } catch (e) {
+        showToast('Sync failed: the server did not answer', 'error');
+      }
+      btn.disabled = false;
+      loadCampaigns();
+    }
+
+    async function setAutoSend(id, on) {
+      const res = await fetch(`/api/campaigns/${id}`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ auto_send: on })
+      });
+      showToast(res.ok ? (on ? 'Auto-send is on: verified leads get a first email automatically'
+        : 'Auto-send is off: this campaign sends only when you press Send Batch')
+        : 'The change was not saved', res.ok ? 'success' : 'error');
+      loadCampaigns();
+    }
+
     async function loadCampaigns() {
-      const res = await fetch('/api/campaigns');
+      const [res, sbRes] = await Promise.all([fetch('/api/campaigns'), fetch('/api/sellbird').catch(() => null)]);
       const camps = await res.json();
+      const sb = sbRes && sbRes.ok ? await sbRes.json() : null;
+      renderSellbird(sb, camps);
       const container = document.getElementById('campaigns-list-container');
       if (!camps.length) {
         container.innerHTML = `<p class="text-slate-500 text-xs">No active campaigns.</p>`;
@@ -1242,10 +1339,20 @@
             <div class="flex items-center gap-3 text-xs text-slate-400 mt-2">
               <span>Leads Found: <b class="text-white">${c.total_leads || 0}</b></span> &middot;
               <span>Verified: <b class="text-sky-400">${c.verified_count || 0}</b></span> &middot;
-              <span>Sent: <b class="text-emerald-400">${c.sent_count || 0}</b></span>
+              <span>Sent: <b class="text-emerald-400">${c.sent_count || 0}</b></span> &middot;
+              <span>Ready to send: <b class="text-emerald-400">${c.ready_leads_count || 0}</b></span>
+            </div>
+            <div class="flex flex-wrap items-center gap-3 text-xs text-slate-400">
+              <span>Sends from: <b class="text-white">${esc(c.inbox_email || 'any active inbox')}</b></span>
+              ${sb && sb.campaign_id === c.id ? '<span class="px-2 py-0.5 rounded-full bg-sky-500/10 text-sky-300 border border-sky-500/20">Sellbird feeds this campaign</span>' : ''}
             </div>
           </div>
           <div class="flex gap-2 items-center">
+            <button onclick="setAutoSend(${c.id}, ${c.auto_send ? 'false' : 'true'})" role="switch" aria-checked="${c.auto_send ? 'true' : 'false'}"
+              title="${c.auto_send ? 'On: verified leads get a first email automatically. Click to turn off.' : 'Off: sends only when you press Send Batch. Click to turn on.'}"
+              class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${c.auto_send ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/20' : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'}">
+              Auto-send: ${c.auto_send ? 'On' : 'Off'}
+            </button>
             ${renderActionButton(c, false)}
             <button onclick="deleteCampaign(${c.id})" title="Delete Campaign" class="px-2.5 py-1.5 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 rounded-lg text-xs transition">
               <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>

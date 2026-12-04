@@ -155,14 +155,16 @@ async def run_checks():
         await conn.close()
 
     # 11. First emails go out by themselves only when the postal address and IMAP login are set,
-    # and never for a campaign named "(drafts)".
+    # and never for a campaign whose Auto-send switch is off.
+    from app.api.campaigns import CampaignUpdate, update_campaign
     conn = await get_db_connection()
     check_ids = []
-    for name in ("auto-check", "auto-check (drafts)"):
+    for name in ("auto-check on", "auto-check off"):
         cur = await conn.execute("INSERT INTO campaigns (name, icp_prompt, status) VALUES (?, 'x', 'ready')", (name,))
         check_ids.append(cur.lastrowid)
     await conn.commit()
     await conn.close()
+    await update_campaign(check_ids[1], CampaignUpdate(auto_send=False))  # a new campaign starts with the switch on
     saved = (settings.postal_address, settings.imap_host, settings.imap_user, settings.imap_password)
     try:
         with patch("app.engine.scheduler.dispatch_campaign_batch", new=AsyncMock(return_value={"dispatched": 1})) as batch:
@@ -172,6 +174,11 @@ async def run_checks():
             assert await send_first_emails() >= 1
             called = [c.args[0] for c in batch.await_args_list]
             assert check_ids[0] in called and check_ids[1] not in called
+            # Switch the second campaign on again: the scheduler now sends for it too.
+            await update_campaign(check_ids[1], CampaignUpdate(auto_send=True))
+            batch.reset_mock()
+            await send_first_emails()
+            assert check_ids[1] in [c.args[0] for c in batch.await_args_list]
     finally:
         settings.postal_address, settings.imap_host, settings.imap_user, settings.imap_password = saved
         conn = await get_db_connection()

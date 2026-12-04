@@ -1266,7 +1266,7 @@
           ${tile('Added in 24 hours', sb.added_24h, 'text-sky-400')}
           ${tile('Named people', sb.named_people)}
         </div>
-        <p class="mt-1 text-slate-500">Only named people are imported. Last contact added: ${esc(sb.last_added_at || 'none yet')} UTC.</p>
+        <p class="mt-1 text-slate-500">Only named people are imported. Last contact added: ${sb.last_added_at ? esc(String(sb.last_added_at).slice(0, 16).replace('T', ' ')) + ' UTC' : 'none yet'}.</p>
         <p class="mt-4 mb-2 font-semibold text-slate-300">Sellbird contacts inside openExplee</p>
         <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
           ${tile('Emailed', im.sent, 'text-emerald-400')}
@@ -1347,10 +1347,10 @@
               ${sb && sb.campaign_id === c.id ? '<span class="px-2 py-0.5 rounded-full bg-sky-500/10 text-sky-300 border border-sky-500/20">Sellbird feeds this campaign</span>' : ''}
             </div>
           </div>
-          <div class="flex gap-2 items-center">
+          <div class="flex gap-2 items-center shrink-0 ml-4">
             <button onclick="setAutoSend(${c.id}, ${c.auto_send ? 'false' : 'true'})" role="switch" aria-checked="${c.auto_send ? 'true' : 'false'}"
               title="${c.auto_send ? 'On: verified leads get a first email automatically. Click to turn off.' : 'Off: sends only when you press Send Batch. Click to turn on.'}"
-              class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${c.auto_send ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/20' : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'}">
+              class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition whitespace-nowrap ${c.auto_send ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/20' : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'}">
               Auto-send: ${c.auto_send ? 'On' : 'Off'}
             </button>
             ${renderActionButton(c, false)}

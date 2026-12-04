@@ -296,12 +296,14 @@ async def send_single_email(
 
 
 async def bounce_rate_too_high() -> Optional[str]:
-    """The reason first emails are on hold, or None. Looks at the last 14 days of sends."""
+    """The reason first emails are on hold, or None. Looks at the last 14 days of sends,
+    and never before settings.bounce_count_from."""
     conn = await get_db_connection()
     try:
         cur = await conn.execute(
             "SELECT COALESCE(SUM(status = 'bounced'), 0) AS bounced, COUNT(*) AS total "
-            "FROM leads WHERE sent_at >= datetime('now', '-14 days')")
+            "FROM leads WHERE datetime(sent_at) >= MAX(datetime('now', '-14 days'), datetime(?))",
+            (settings.bounce_count_from or "2000-01-01",))
         row = await cur.fetchone()
     finally:
         await conn.close()

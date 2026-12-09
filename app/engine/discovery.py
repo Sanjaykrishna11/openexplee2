@@ -399,12 +399,14 @@ async def _is_target_company(icp_prompt: str, name: str, domain: str, page_text:
     return True
 
 
-async def discover_leads_for_icp(icp_prompt: str, max_companies: int = 10) -> List[Dict[str, Any]]:
+async def discover_leads_for_icp(
+    icp_prompt: str, max_companies: int = 10, exclude: Optional[set] = None,
+) -> List[Dict[str, Any]]:
     """
     Takes a natural-language ICP (e.g. 'B2B SaaS companies in California using Stripe')
     and discovers target companies, decision-makers, and verified emails.
     """
-    suppressed_domains = await _get_suppressed_domains()
+    suppressed_domains = set(await _get_suppressed_domains()) | (exclude or set())
 
     # 1. Gather candidate domains from AI domain intelligence and web search
     raw_results = []

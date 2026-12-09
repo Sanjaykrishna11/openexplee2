@@ -41,9 +41,22 @@ async def get_next_available_inbox(campaign_id: Optional[int] = None) -> Optiona
         await conn.close()
 
 
-def compliance_footer() -> str:
+async def _campaign_postal_address(lead_id: Optional[int]) -> str:
+    if not lead_id:
+        return ""
+    conn = await get_db_connection()
+    try:
+        cur = await conn.execute(
+            "SELECT c.postal_address FROM leads l JOIN campaigns c ON c.id = l.campaign_id WHERE l.id = ?", (lead_id,))
+        row = await cur.fetchone()
+        return (row["postal_address"] or "") if row else ""
+    finally:
+        await conn.close()
+
+
+def compliance_footer(postal_address: str = "") -> str:
     """Opt-out line plus postal address, added under every cold email and follow-up."""
-    lines = [settings.opt_out_line.strip(), settings.postal_address.strip()]
+    lines = [settings.opt_out_line.strip(), (postal_address or settings.postal_address).strip()]
     return "\n\n".join(line for line in lines if line)
 
 
@@ -264,7 +277,7 @@ async def send_single_email(
 
     clean_subject = resolve_spintax(subject)
     clean_body = resolve_spintax(body)
-    footer = "" if is_reply else compliance_footer()
+    footer = "" if is_reply else compliance_footer(await _campaign_postal_address(lead_id))
     if footer and footer not in clean_body:
         clean_body = f"{clean_body.rstrip()}\n\n{footer}"
     result = {"success": False, "inbox_email": inbox["email"], "error": None}

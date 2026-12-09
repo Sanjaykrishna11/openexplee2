@@ -21,6 +21,9 @@ class AutopilotRequest(BaseModel):
     auto_send: bool = False
     max_campaigns: int = 3
     leads_per_campaign: int = 5
+    inbox_id: Optional[int] = None
+    postal_address: str = ""
+    booking_url: str = ""
 
 
 @router.post("/analyze-product")
@@ -36,6 +39,22 @@ async def launch_autopilot(req: AutopilotRequest, background_tasks: BackgroundTa
     2. Creates campaigns for each ICP segment
     3. Discovers leads, verifies mailboxes, drafts AI copy, and optionally auto-sends
     """
+    sender_name = None
+    if req.inbox_id is not None:
+        conn = await get_db_connection()
+        try:
+            cur = await conn.execute("SELECT display_name FROM inboxes WHERE id = ?", (req.inbox_id,))
+            inbox = await cur.fetchone()
+        finally:
+            await conn.close()
+        if not inbox:
+            raise HTTPException(status_code=400, detail="That sending inbox does not exist.")
+        sender_name = ((inbox["display_name"] or "").split() or [None])[0]
+    if req.auto_send and (req.inbox_id is None or not req.postal_address.strip()):
+        raise HTTPException(status_code=400, detail=(
+            "Automatic sending needs this company's sending inbox and its postal address. "
+            "US law requires the address in every commercial email."))
+
     analysis = await analyze_my_product(req.url)
     value_prop = analysis.get("value_proposition") or f"Solutions by {req.url}"
     product_name = analysis.get("product_name", req.url)
@@ -51,10 +70,12 @@ async def launch_autopilot(req: AutopilotRequest, background_tasks: BackgroundTa
             icp_query = icp.get("icp_query") or value_prop
             cursor = await conn.execute(
                 """
-                INSERT INTO campaigns (name, icp_prompt, target_industry, value_proposition, workspace, status)
-                VALUES (?, ?, ?, ?, ?, 'discovering')
+                INSERT INTO campaigns (name, icp_prompt, target_industry, value_proposition, workspace, status,
+                    auto_send, inbox_id, postal_address, sender_name, booking_url, last_discovered_at)
+                VALUES (?, ?, ?, ?, ?, 'discovering', ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 """,
-                (camp_name, icp_query, product_name[:80], value_prop, workspace),
+                (camp_name, icp_query, product_name[:80], value_prop, workspace, int(req.auto_send),
+                 req.inbox_id, req.postal_address.strip() or None, sender_name, req.booking_url.strip()),
             )
             cid = cursor.lastrowid
             created.append({"id": cid, "name": camp_name, "icp_query": icp_query})
@@ -63,7 +84,6 @@ async def launch_autopilot(req: AutopilotRequest, background_tasks: BackgroundTa
                 cid,
                 icp_query,
                 value_prop,
-                req.auto_send,
                 max(1, min(req.leads_per_campaign, 15)),
             )
         await conn.commit()
@@ -93,7 +113,6 @@ async def run_discovery_task(
     campaign_id: int,
     icp_prompt: str,
     value_prop: str,
-    auto_send: bool = False,
     max_companies: int = 8,
 ):
     # Set status to discovering
@@ -101,23 +120,23 @@ async def run_discovery_task(
     try:
         await conn.execute("UPDATE campaigns SET status = 'discovering' WHERE id = ?", (campaign_id,))
         await conn.commit()
-        cur = await conn.execute("SELECT booking_url FROM campaigns WHERE id = ?", (campaign_id,))
+        cur = await conn.execute("SELECT booking_url, sender_name FROM campaigns WHERE id = ?", (campaign_id,))
         camp_row = await cur.fetchone()
         campaign_booking_url = camp_row["booking_url"] if camp_row else None
+        sender = {"sender_name": camp_row["sender_name"]} if camp_row and camp_row["sender_name"] else {}
     finally:
         await conn.close()
 
     try:
-        leads = await discover_leads_for_icp(icp_prompt, max_companies=max_companies)
-
-        # A second discovery run must not add a company the campaign already holds.
+        # A company already held by any campaign is skipped before the search fills its quota,
+        # so a repeat run finds new companies and no company is approached twice.
         conn = await get_db_connection()
         try:
-            cur = await conn.execute("SELECT company_domain FROM leads WHERE campaign_id = ?", (campaign_id,))
-            known = {r["company_domain"] for r in await cur.fetchall()}
+            cur = await conn.execute("SELECT DISTINCT company_domain FROM leads WHERE company_domain IS NOT NULL")
+            known = {r["company_domain"].lower() for r in await cur.fetchall()}
         finally:
             await conn.close()
-        leads = [l for l in leads if l["company_domain"] not in known]
+        leads = await discover_leads_for_icp(icp_prompt, max_companies=max_companies, exclude=known)
 
         enriched_leads = []
         for l in leads:
@@ -144,6 +163,7 @@ async def run_discovery_task(
                     company_summary=l.get("summary", ""),
                     value_proposition=value_prop,
                     booking_url=campaign_booking_url,
+                    **sender,
                 )
                 if email_draft.get("subject"):
                     subject = email_draft["subject"]
@@ -188,14 +208,12 @@ async def run_discovery_task(
         finally:
             await conn.close()
 
-        if auto_send:
-            await dispatch_campaign_batch(campaign_id, limit=max_companies)
-
     except Exception as e:
         print(f"[Campaign Task Error]: {e}")
         conn = await get_db_connection()
         try:
-            await conn.execute("UPDATE campaigns SET status = 'error' WHERE id = ?", (campaign_id,))
+            await conn.execute("UPDATE campaigns SET status = CASE WHEN EXISTS(SELECT 1 FROM leads WHERE campaign_id = campaigns.id) "
+                "THEN 'ready' ELSE 'error' END WHERE id = ?", (campaign_id,))
             await conn.commit()
         finally:
             await conn.close()
@@ -243,15 +261,16 @@ async def list_campaigns():
 async def create_campaign(req: CampaignCreate, background_tasks: BackgroundTasks):
     conn = await get_db_connection()
     cursor = await conn.execute("""
-        INSERT INTO campaigns (name, icp_prompt, target_industry, value_proposition, workspace, status)
-        VALUES (?, ?, ?, ?, ?, 'draft')
-    """, (req.name, req.icp_prompt, req.target_industry, req.value_proposition, req.workspace or "Viktron.ai"))
+        INSERT INTO campaigns (name, icp_prompt, target_industry, value_proposition, workspace, status, auto_send)
+        VALUES (?, ?, ?, ?, ?, 'draft', ?)
+    """, (req.name, req.icp_prompt, req.target_industry, req.value_proposition, req.workspace or "Viktron.ai",
+          int(req.auto_send)))
     campaign_id = cursor.lastrowid
     await conn.commit()
     await conn.close()
 
     # Automatically trigger discovery in the background
-    background_tasks.add_task(run_discovery_task, campaign_id, req.icp_prompt, req.value_proposition, req.auto_send)
+    background_tasks.add_task(run_discovery_task, campaign_id, req.icp_prompt, req.value_proposition)
 
     return {"id": campaign_id, "name": req.name, "status": "discovering"}
 
@@ -296,7 +315,6 @@ async def trigger_campaign_discovery(campaign_id: int, background_tasks: Backgro
         campaign_id,
         camp_dict["icp_prompt"],
         camp_dict.get("value_proposition") or "",
-        False
     )
     return {"id": campaign_id, "status": "discovering"}
 

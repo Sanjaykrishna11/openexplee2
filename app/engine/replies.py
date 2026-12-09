@@ -395,53 +395,132 @@ async def handle_bounces(addresses: List[str], reason: str = "hard_bounce: bounc
     return {"ok": True, "action": "bounce_suppressed", "count": len(addresses)}
 
 
-def _fetch_imap(lead_emails: set, since_days: int = 3) -> List[Dict[str, Any]]:
-    """Blocking IMAP read. Opens the inbox read-only, so no message is marked as seen."""
-    found: List[Dict[str, Any]] = []
-    box = imaplib.IMAP4_SSL(settings.imap_host, settings.imap_port)
+IMAP_HOSTS = {"google": "imap.gmail.com", "outlook": "outlook.office365.com"}
+BOUNCE_SENDERS = ("mailer-daemon", "postmaster")
+
+
+def imap_host_for(inbox: Dict[str, Any]) -> str:
+    """The IMAP server of a connected inbox, or "" when its provider has no mailbox to read."""
+    if inbox.get("imap_host"):
+        return inbox["imap_host"]
+    if inbox.get("provider") == "custom":
+        return re.sub(r"^smtp\.", "imap.", inbox.get("smtp_host") or "")
+    return IMAP_HOSTS.get(inbox.get("provider") or "", "")
+
+
+def check_mailbox(host: str, user: str, password: str) -> None:
+    """Raises when the mailbox cannot be opened."""
+    box = imaplib.IMAP4_SSL(host, settings.imap_port, timeout=20)
     try:
-        box.login(settings.imap_user, settings.imap_password)
+        box.login(user, password)
         box.select("INBOX", readonly=True)
-        since = (datetime.utcnow() - timedelta(days=since_days)).strftime("%d-%b-%Y")
-        _, data = box.search(None, "SINCE", since)
-        ids = data[0].split()
-        if not ids:
-            return found
-        _, heads = box.fetch(b",".join(ids), "(BODY.PEEK[HEADER.FIELDS (FROM)])")
-        wanted = [
-            item[0].split()[0] for item in heads
-            if isinstance(item, tuple)
-            and parseaddr(email.message_from_bytes(item[1], policy=policy.default)["From"] or "")[1].lower()
-            in lead_emails
-        ]
-        for num in wanted:
-            _, full = box.fetch(num, "(BODY.PEEK[])")
-            found.append(parse_raw(full[0][1]))
     finally:
         try:
             box.logout()
         except Exception:
             pass
-    return found
+
+
+def _fetch_imap(
+    lead_emails: set, host: str, user: str, password: str, since_days: int = 3,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Blocking IMAP read, returning replies and bounced addresses.
+    Opens the inbox read-only, so no message is marked as seen."""
+    found: List[Dict[str, Any]] = []
+    bounced: List[str] = []
+    box = imaplib.IMAP4_SSL(host, settings.imap_port, timeout=30)
+    try:
+        box.login(user, password)
+        box.select("INBOX", readonly=True)
+        since = (datetime.utcnow() - timedelta(days=since_days)).strftime("%d-%b-%Y")
+        _, data = box.search(None, "SINCE", since)
+        ids = data[0].split()
+        if not ids:
+            return found, bounced
+        _, heads = box.fetch(b",".join(ids), "(BODY.PEEK[HEADER.FIELDS (FROM)])")
+        for item in heads:
+            if not isinstance(item, tuple):
+                continue
+            sender = parseaddr(email.message_from_bytes(item[1], policy=policy.default)["From"] or "")[1].lower()
+            is_bounce = sender.split("@")[0] in BOUNCE_SENDERS
+            if sender not in lead_emails and not is_bounce:
+                continue
+            _, full = box.fetch(item[0].split()[0], "(BODY.PEEK[])")
+            if is_bounce:
+                bounced.extend(bounced_recipients(full[0][1]))
+            else:
+                found.append(parse_raw(full[0][1]))
+    finally:
+        try:
+            box.logout()
+        except Exception:
+            pass
+    return found, bounced
+
+
+async def _set_inbox_error(inbox: Dict[str, Any], error: str) -> None:
+    """A mailbox that cannot be read hides opt-outs, so its inbox stops sending until it opens again."""
+    mine = (inbox.get("error_message") or "").startswith("Reply check:")
+    if error:
+        status, message = "error", f"Reply check: {error}"[:300]
+    elif mine:
+        status, message = "active", None
+    else:
+        return
+    conn = await get_db_connection()
+    try:
+        await conn.execute("UPDATE inboxes SET status = ?, error_message = ? WHERE id = ?",
+                           (status, message, inbox["id"]))
+        await conn.commit()
+    finally:
+        await conn.close()
 
 
 async def poll_replies() -> int:
-    """Reads new replies from the IMAP mailbox and handles each one. Returns how many it acted on."""
-    if not (settings.imap_host and settings.imap_user and settings.imap_password):
-        return 0
+    """Reads new replies from every connected mailbox. Returns how many it acted on."""
     conn = await get_db_connection()
     try:
         cur = await conn.execute(
             "SELECT DISTINCT LOWER(email) AS e FROM leads WHERE sent_at IS NOT NULL AND email IS NOT NULL"
         )
         lead_emails = {r["e"] for r in await cur.fetchall()}
+        cur = await conn.execute("SELECT * FROM inboxes WHERE status != 'paused'")
+        inboxes = [dict(r) for r in await cur.fetchall()]
     finally:
         await conn.close()
     if not lead_emails:
         return 0
 
+    items: List[Dict[str, Any]] = []
+    bounced: List[str] = []
+    shared = bool(settings.imap_host and settings.imap_user and settings.imap_password)
+    if shared:
+        # A failure here raises, and the scheduler holds follow-ups for this tick.
+        got = await asyncio.to_thread(
+            _fetch_imap, lead_emails, settings.imap_host, settings.imap_user, settings.imap_password)
+        items, bounced = list(got[0]), list(got[1])
+    for inbox in inboxes:
+        host, user = imap_host_for(inbox), inbox.get("smtp_user") or ""
+        password = inbox.get("smtp_password") or ""
+        if not host or password in ("", "none") or (shared and user.lower() == settings.imap_user.lower()):
+            continue
+        try:
+            got = await asyncio.to_thread(_fetch_imap, lead_emails, host, user, password)
+        except Exception as exc:
+            print(f"[Replies] {inbox['email']}: mailbox not readable, sending stopped: {exc}")
+            await _set_inbox_error(inbox, str(exc))
+            continue
+        await _set_inbox_error(inbox, "")
+        items += got[0]
+        bounced += got[1]
+
+    # Only addresses we wrote to: anyone can mail a fake bounce notice.
+    ours = sorted({a for a in bounced if a in lead_emails})
+    if ours:
+        await handle_bounces(ours)
+
     handled = 0
-    for item in await asyncio.to_thread(_fetch_imap, lead_emails):
+    for item in items:
         result = await handle_inbound(**item)
         if result.get("action") not in (None, "duplicate"):
             handled += 1

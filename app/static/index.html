@@ -283,11 +283,23 @@
               <i data-lucide="zap" class="w-3.5 h-3.5"></i> Run Full Autopilot
             </button>
           </div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <label class="text-xs text-slate-300">Send from (add it under Inboxes first)
+              <select id="autopilot-inbox" onfocus="fillAutopilotInboxes()" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white">
+                <option value="">Choose an inbox</option>
+              </select>
+            </label>
+            <label class="text-xs text-slate-300">Company postal address (required by law)
+              <input type="text" id="autopilot-address" autocomplete="street-address" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white">
+            </label>
+            <label class="text-xs text-slate-300">Booking link (optional)
+              <input type="url" id="autopilot-booking" placeholder="https://cal.com/you/15min" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white">
+            </label>
+          </div>
           <label class="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
             <input type="checkbox" id="autopilot-autosend"
               class="rounded bg-slate-900 border-slate-700 text-indigo-500">
-            <span>Automatically start sending verified leads using connected safe inboxes (with Cal.com booking
-              link)</span>
+            <span>Send to verified leads automatically from the inbox above, and keep finding new ones</span>
           </label>
         </div>
 
@@ -597,6 +609,13 @@
             <div>
               <label class="block text-xs uppercase text-slate-400 font-semibold mb-1">Sender Name</label>
               <input type="text" id="inbox-name" required placeholder="Alex Morgan"
+                class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white">
+            </div>
+
+            <div id="inbox-imap-wrap" class="hidden">
+              <label for="inbox-imap" class="block text-xs uppercase text-slate-400 font-semibold mb-1">IMAP Host
+                (to read replies)</label>
+              <input type="text" id="inbox-imap" placeholder="Same as SMTP host, with imap. for smtp."
                 class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white">
             </div>
 
@@ -1502,6 +1521,7 @@
       const userInput = document.getElementById('inbox-user');
       const passLabel = document.getElementById('label-inbox-pass');
       const passHint = document.getElementById('hint-inbox-pass');
+      document.getElementById('inbox-imap-wrap').classList.toggle('hidden', p !== 'custom');
 
       if (p === 'cf_worker') {
         custom.classList.remove('hidden');
@@ -1535,7 +1555,7 @@
         userLabel.innerText = 'SMTP Username';
         userInput.placeholder = 'alex@trycompany.com';
         passLabel.innerText = 'App Password / Password';
-        passHint.innerHTML = 'For Google, use a 16-character <b>App Password</b>.';
+        passHint.innerHTML = 'For Google, use a 16-character <b>App Password</b> and turn on IMAP.';
       }
     }
 
@@ -1551,7 +1571,8 @@
         cc_email: document.getElementById('inbox-cc')?.value || null,
         daily_quota: parseInt(document.getElementById('inbox-quota').value) || 35,
         smtp_host: document.getElementById('inbox-host').value || null,
-        smtp_port: parseInt(document.getElementById('inbox-port').value) || 587
+        smtp_port: parseInt(document.getElementById('inbox-port').value) || 587,
+        imap_host: document.getElementById('inbox-imap').value.trim() || null
       };
 
       try {
@@ -1750,6 +1771,15 @@
       }
     }
 
+    async function fillAutopilotInboxes() {
+      const select = document.getElementById('autopilot-inbox');
+      const chosen = select.value;
+      const inboxes = await (await fetch('/api/inboxes')).json();
+      select.replaceChildren(new Option('Choose an inbox', ''), ...inboxes.map(i => new Option(i.email, i.id)));
+      select.value = chosen;
+    }
+    fillAutopilotInboxes();
+
     async function handleLaunchAutopilot() {
       const url = document.getElementById('analyze-website-input').value.trim();
       if (!url) return showToast('Enter a website URL first', 'error');
@@ -1762,9 +1792,15 @@
         const res = await fetch('/api/campaigns/autopilot', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url, auto_send: autoSend, max_campaigns: 3, leads_per_campaign: 5 })
+          body: JSON.stringify({
+            url, auto_send: autoSend, max_campaigns: 3, leads_per_campaign: 5,
+            inbox_id: parseInt(document.getElementById('autopilot-inbox').value) || null,
+            postal_address: document.getElementById('autopilot-address').value.trim(),
+            booking_url: document.getElementById('autopilot-booking').value.trim()
+          })
         });
         const data = await res.json();
+        if (!res.ok) return showToast(data.detail || 'Autopilot failed', 'error');
         showToast(`Autopilot created ${data.campaigns_created.length} campaigns for ${data.product_name}! Discovering & enriching leads now.`);
         loadCampaigns();
       } catch (err) {

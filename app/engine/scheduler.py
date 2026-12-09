@@ -1,9 +1,10 @@
 import asyncio
 import traceback
+from typing import Optional
 from app.config import settings
 from app.database import get_db_connection
 from app.engine.sequencer import dispatch_campaign_batch, get_next_available_inbox, send_single_email
-from app.engine.replies import booking_link, poll_replies, sync_relay_bounces
+from app.engine.replies import booking_link, imap_host_for, poll_replies, sync_relay_bounces
 from app.engine.copywriter import generate_cold_email, greeting_name
 from app.engine.sellbird_link import IMPORT_MARKER, run_sync
 from app.engine.verifier import verify_email_smtp
@@ -96,13 +97,17 @@ async def process_due_followups(limit: int = 10) -> int:
 async def send_first_emails() -> int:
     """Sends one first email for each ready campaign that has a verified lead with no email yet."""
     # Hold first emails until the app can read opt-outs and the footer has a postal address.
-    if not (settings.postal_address.strip() and settings.imap_host and settings.imap_user and settings.imap_password):
-        return 0
+    shared_mailbox = bool(settings.imap_host and settings.imap_user and settings.imap_password)
     conn = await get_db_connection()
     try:
         # auto_send is the Auto-send switch on the campaign card in the dashboard.
-        cur = await conn.execute("SELECT id FROM campaigns WHERE status = 'ready' AND auto_send = 1")
-        campaign_ids = [r["id"] for r in await cur.fetchall()]
+        cur = await conn.execute(
+            "SELECT c.id, c.postal_address, i.provider, i.smtp_host, i.imap_host FROM campaigns c "
+            "LEFT JOIN inboxes i ON i.id = c.inbox_id WHERE c.status = 'ready' AND c.auto_send = 1")
+        campaign_ids = [
+            r["id"] for r in map(dict, await cur.fetchall())
+            if (r["postal_address"] or settings.postal_address).strip() and (shared_mailbox or imap_host_for(r))
+        ]
     finally:
         await conn.close()
 
@@ -120,7 +125,7 @@ async def prepare_pending_leads(limit: int = 3) -> int:
     conn = await get_db_connection()
     try:
         cur = await conn.execute("""
-            SELECT l.*, c.value_proposition, c.booking_url AS campaign_booking_url FROM leads l
+            SELECT l.*, c.value_proposition, c.booking_url AS campaign_booking_url, c.sender_name FROM leads l
             JOIN campaigns c ON c.id = l.campaign_id
             WHERE l.status IN ('enriched', 'queued', 'discovered')
               AND l.email IS NOT NULL AND l.email != ''
@@ -156,6 +161,7 @@ async def prepare_pending_leads(limit: int = 3) -> int:
                 company_summary="",
                 value_proposition=lead.get("value_proposition") or "",
                 booking_url=lead.get("campaign_booking_url"),
+                **({"sender_name": lead["sender_name"]} if lead.get("sender_name") else {}),
             )
             subject, body = draft["subject"], draft["body"]
         conn = await get_db_connection()
@@ -168,6 +174,40 @@ async def prepare_pending_leads(limit: int = 3) -> int:
         finally:
             await conn.close()
     return len(leads)
+
+
+_discovery: Optional[asyncio.Task] = None
+
+
+async def top_up_discovery() -> Optional[int]:
+    """Starts one lead search for an auto-send campaign that is running out of sendable leads.
+    At most one search at a time, and one a day for each campaign. Returns the campaign id."""
+    global _discovery
+    if _discovery and not _discovery.done():
+        return None
+    conn = await get_db_connection()
+    try:
+        cur = await conn.execute("""
+            SELECT c.id, c.icp_prompt, c.value_proposition FROM campaigns c
+            WHERE c.auto_send = 1 AND c.status IN ('ready', 'error')
+              AND (c.last_discovered_at IS NULL OR c.last_discovered_at <= datetime('now', '-1 day'))
+              AND (SELECT COUNT(*) FROM leads l WHERE l.campaign_id = c.id
+                   AND l.status IN ('enriched', 'queued', 'discovered')
+                   AND l.verification_status IN ('verified', 'catch_all')) < 5
+            ORDER BY c.last_discovered_at ASC NULLS FIRST, c.id LIMIT 1
+        """)
+        row = await cur.fetchone()
+        if not row:
+            return None
+        await conn.execute("UPDATE campaigns SET last_discovered_at = CURRENT_TIMESTAMP WHERE id = ?", (row["id"],))
+        await conn.commit()
+    finally:
+        await conn.close()
+    from app.api.campaigns import run_discovery_task  # imported here: the API layer imports the engine
+    # A search takes minutes, so it runs beside the tick and replies are still read on time.
+    _discovery = asyncio.create_task(
+        run_discovery_task(row["id"], row["icp_prompt"], row["value_proposition"] or ""))
+    return row["id"]
 
 
 async def run_scheduler_loop(interval_seconds: int = 300) -> None:
@@ -185,6 +225,7 @@ async def run_scheduler_loop(interval_seconds: int = 300) -> None:
             try:
                 await asyncio.to_thread(run_sync, settings.sellbird_campaign_id or None, True)
                 await prepare_pending_leads()
+                await top_up_discovery()
             except Exception as exc:
                 print(f"[Scheduler] Sellbird sync or lead preparation failed: {exc!r}")
             # Replies next: someone who answered or opted out must not get a follow-up.

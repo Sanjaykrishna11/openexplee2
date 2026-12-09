@@ -140,7 +140,11 @@ async def init_db():
             ("leads", "reply_intent", "TEXT"),
             ("leads", "auto_replies_sent", "INTEGER DEFAULT 0"),
             ("inboxes", "reply_to", "TEXT"),
-            ("inboxes", "cc_email", "TEXT")
+            ("inboxes", "cc_email", "TEXT"),
+            ("inboxes", "imap_host", "TEXT"),
+            ("campaigns", "postal_address", "TEXT"),
+            ("campaigns", "sender_name", "TEXT"),
+            ("campaigns", "last_discovered_at", "TIMESTAMP")
         ]:
             try:
                 await db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_type};")
@@ -151,7 +155,9 @@ async def init_db():
                 await db.execute("UPDATE campaigns SET auto_send = 0 WHERE name LIKE '%(drafts)%'")
 
         # A discovery task dies with the server. On start, nothing can still be discovering.
-        await db.execute("UPDATE campaigns SET status = 'error' WHERE status = 'discovering'")
+        await db.execute(
+            "UPDATE campaigns SET status = CASE WHEN EXISTS(SELECT 1 FROM leads WHERE campaign_id = campaigns.id) "
+            "THEN 'ready' ELSE 'error' END WHERE status = 'discovering'")
         await db.commit()
 
 

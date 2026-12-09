@@ -1,3 +1,4 @@
+import asyncio
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from typing import Optional, List
@@ -5,6 +6,7 @@ import aiosmtplib
 import httpx
 import ssl
 from app.config import settings
+from app.engine.replies import check_mailbox, imap_host_for
 from app.database import get_db_connection
 from app.engine.warmup import check_domain_dns_health, simulate_warmup_tick
 
@@ -23,6 +25,7 @@ class InboxCreate(BaseModel):
     cc_email: Optional[str] = None
     daily_quota: Optional[int] = 35
     allow_primary_domain: bool = False
+    imap_host: Optional[str] = None
 
 
 class CheckDnsRequest(BaseModel):
@@ -80,16 +83,25 @@ async def create_inbox(req: InboxCreate):
     if not smtp_host:
         raise HTTPException(status_code=400, detail="SMTP host or endpoint URL is required")
 
+    imap_host = imap_host_for({"provider": req.provider, "smtp_host": smtp_host, "imap_host": req.imap_host})
+    if imap_host and req.smtp_password not in ("", "none"):
+        try:
+            await asyncio.to_thread(check_mailbox, imap_host, req.smtp_user, req.smtp_password)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=(
+                f"Cannot read the mailbox on {imap_host}: {e}. Replies and opt-outs must be readable. "
+                "Gmail needs an app password with IMAP on."))
+
     conn = await get_db_connection()
     try:
         cursor = await conn.execute("""
             INSERT INTO inboxes (
                 email, display_name, provider, smtp_host, smtp_port,
-                smtp_user, smtp_password, reply_to, cc_email, daily_quota, status, health_score
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 100)
+                smtp_user, smtp_password, reply_to, cc_email, daily_quota, imap_host, status, health_score
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 100)
         """, (
             req.email, req.display_name, req.provider, smtp_host, smtp_port,
-            req.smtp_user, req.smtp_password, req.reply_to, req.cc_email, req.daily_quota
+            req.smtp_user, req.smtp_password, req.reply_to, req.cc_email, req.daily_quota, req.imap_host
         ))
         inbox_id = cursor.lastrowid
         await conn.commit()

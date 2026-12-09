@@ -168,12 +168,13 @@ async def call_llm_json(prompt: str, provider: Optional[str] = None, api_key: Op
             if prov == "claude_cli":
                 raw_text = await _call_claude_cli(prompt)
             elif prov == "thor_ollama":
+                # The GPU is shared with video jobs, so a long page can take over a minute.
                 raw_text = await _call_openai_compatible(
-                    settings.thor_ollama_url, settings.thor_ollama_model, prompt
+                    settings.thor_ollama_url, settings.thor_ollama_model, prompt, timeout=240.0
                 )
-            elif prov == "ollama":
+            elif prov == "ollama" and settings.ollama_model:
                 raw_text = await _call_openai_compatible(
-                    settings.ollama_base_url, "llama3.2", prompt
+                    settings.ollama_base_url, settings.ollama_model, prompt
                 )
             elif prov == "gemini" and (api_key or settings.gemini_api_key):
                 raw_text = await _call_gemini(prompt, api_key or settings.gemini_api_key or "")
@@ -191,6 +192,6 @@ async def call_llm_json(prompt: str, provider: Optional[str] = None, api_key: Op
             if raw_text:
                 return _extract_json_blob(raw_text)
         except Exception as exc:
-            print(f"[LLM:{prov}] error: {exc} | raw: {repr(raw_text)[:200] if raw_text else 'None'}")
+            print(f"[LLM:{prov}] error: {type(exc).__name__} {exc} | raw: {repr(raw_text)[:200] if raw_text else 'None'}")
 
     return None

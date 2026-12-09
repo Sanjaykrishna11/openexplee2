@@ -176,6 +176,23 @@ async def verify_email_smtp(email: str, timeout: float = 2.0) -> Dict[str, Any]:
             result["score"] = 40
             result["details"] = f"Domain has mail servers ({primary_mx}). Mailbox not checked ({type(e).__name__})."
 
+    return apply_gateway_rule(result, primary_mx)
+
+
+# Mail security gateways answer yes to the RCPT check before the real mailbox is asked.
+GATEWAY_MX_WORDS = ("mimecast", "pphosted", "proofpoint", "ppe-hosted", "barracuda", "messagelabs",
+                    "iphmx", "mailcontrol", "forcepoint", "trendmicro", "sophos", "fireeyecloud")
+
+
+def is_gateway(mx_host: str) -> bool:
+    return any(word in (mx_host or "").lower() for word in GATEWAY_MX_WORDS)
+
+
+def apply_gateway_rule(result: Dict[str, Any], mx_host: str) -> Dict[str, Any]:
+    """A yes from a gateway is not proof. Three Mimecast addresses said yes and then bounced as unknown."""
+    if result.get("status") == "verified" and is_gateway(mx_host):
+        result.update(status="risky", score=40,
+                      details=f"Mail gateway ({mx_host}) accepts every address, so the mailbox is unconfirmed.")
     return result
 
 

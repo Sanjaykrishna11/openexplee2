@@ -96,17 +96,17 @@ async def process_due_followups(limit: int = 10) -> int:
 
 async def send_first_emails() -> int:
     """Sends one first email for each ready campaign that has a verified lead with no email yet."""
-    # Hold first emails until the app can read opt-outs and the footer has a postal address.
+    # Hold first emails until the app can read opt-outs.
     shared_mailbox = bool(settings.imap_host and settings.imap_user and settings.imap_password)
     conn = await get_db_connection()
     try:
         # auto_send is the Auto-send switch on the campaign card in the dashboard.
         cur = await conn.execute(
-            "SELECT c.id, c.postal_address, i.provider, i.smtp_host, i.imap_host FROM campaigns c "
+            "SELECT c.id, i.provider, i.smtp_host, i.imap_host FROM campaigns c "
             "LEFT JOIN inboxes i ON i.id = c.inbox_id WHERE c.status = 'ready' AND c.auto_send = 1")
         campaign_ids = [
             r["id"] for r in map(dict, await cur.fetchall())
-            if (r["postal_address"] or settings.postal_address).strip() and (shared_mailbox or imap_host_for(r))
+            if shared_mailbox or imap_host_for(r)
         ]
     finally:
         await conn.close()

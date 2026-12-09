@@ -154,7 +154,7 @@ async def run_checks():
         await conn.commit()
         await conn.close()
 
-    # 11. First emails go out by themselves only when the postal address and IMAP login are set,
+    # 11. First emails go out by themselves only when the IMAP login is set (no postal address needed),
     # and never for a campaign whose Auto-send switch is off.
     from app.api.campaigns import CampaignUpdate, update_campaign
     conn = await get_db_connection()
@@ -168,9 +168,9 @@ async def run_checks():
     saved = (settings.postal_address, settings.imap_host, settings.imap_user, settings.imap_password)
     try:
         with patch("app.engine.scheduler.dispatch_campaign_batch", new=AsyncMock(return_value={"dispatched": 1})) as batch:
-            settings.postal_address = ""
+            settings.postal_address, settings.imap_host = "", ""
             assert await send_first_emails() == 0 and not batch.await_count
-            settings.postal_address, settings.imap_host, settings.imap_user, settings.imap_password = "1 Test St", "h", "u", "p"
+            settings.postal_address, settings.imap_host, settings.imap_user, settings.imap_password = "", "h", "u", "p"
             assert await send_first_emails() >= 1
             called = [c.args[0] for c in batch.await_args_list]
             assert check_ids[0] in called and check_ids[1] not in called

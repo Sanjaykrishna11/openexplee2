@@ -22,7 +22,6 @@ class AutopilotRequest(BaseModel):
     max_campaigns: int = 3
     leads_per_campaign: int = 5
     inbox_id: Optional[int] = None
-    postal_address: str = ""
     booking_url: str = ""
 
 
@@ -50,10 +49,8 @@ async def launch_autopilot(req: AutopilotRequest, background_tasks: BackgroundTa
         if not inbox:
             raise HTTPException(status_code=400, detail="That sending inbox does not exist.")
         sender_name = ((inbox["display_name"] or "").split() or [None])[0]
-    if req.auto_send and (req.inbox_id is None or not req.postal_address.strip()):
-        raise HTTPException(status_code=400, detail=(
-            "Automatic sending needs this company's sending inbox and its postal address. "
-            "US law requires the address in every commercial email."))
+    if req.auto_send and req.inbox_id is None:
+        raise HTTPException(status_code=400, detail="Automatic sending needs this company's sending inbox.")
 
     analysis = await analyze_my_product(req.url)
     value_prop = analysis.get("value_proposition") or f"Solutions by {req.url}"
@@ -71,11 +68,11 @@ async def launch_autopilot(req: AutopilotRequest, background_tasks: BackgroundTa
             cursor = await conn.execute(
                 """
                 INSERT INTO campaigns (name, icp_prompt, target_industry, value_proposition, workspace, status,
-                    auto_send, inbox_id, postal_address, sender_name, booking_url, last_discovered_at)
-                VALUES (?, ?, ?, ?, ?, 'discovering', ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    auto_send, inbox_id, sender_name, booking_url, last_discovered_at)
+                VALUES (?, ?, ?, ?, ?, 'discovering', ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 """,
                 (camp_name, icp_query, product_name[:80], value_prop, workspace, int(req.auto_send),
-                 req.inbox_id, req.postal_address.strip() or None, sender_name, req.booking_url.strip()),
+                 req.inbox_id, sender_name, req.booking_url.strip()),
             )
             cid = cursor.lastrowid
             created.append({"id": cid, "name": camp_name, "icp_query": icp_query})

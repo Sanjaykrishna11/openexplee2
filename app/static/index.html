@@ -283,14 +283,11 @@
               <i data-lucide="zap" class="w-3.5 h-3.5"></i> Run Full Autopilot
             </button>
           </div>
-          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label class="text-xs text-slate-300">Send from (add it under Inboxes first)
               <select id="autopilot-inbox" onfocus="fillAutopilotInboxes()" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white">
                 <option value="">Choose an inbox</option>
               </select>
-            </label>
-            <label class="text-xs text-slate-300">Company postal address (required by law)
-              <input type="text" id="autopilot-address" autocomplete="street-address" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white">
             </label>
             <label class="text-xs text-slate-300">Booking link (optional)
               <input type="url" id="autopilot-booking" placeholder="https://cal.com/you/15min" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white">
@@ -1795,7 +1792,6 @@
           body: JSON.stringify({
             url, auto_send: autoSend, max_campaigns: 3, leads_per_campaign: 5,
             inbox_id: parseInt(document.getElementById('autopilot-inbox').value) || null,
-            postal_address: document.getElementById('autopilot-address').value.trim(),
             booking_url: document.getElementById('autopilot-booking').value.trim()
           })
         });

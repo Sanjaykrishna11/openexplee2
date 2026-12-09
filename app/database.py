@@ -142,7 +142,6 @@ async def init_db():
             ("inboxes", "reply_to", "TEXT"),
             ("inboxes", "cc_email", "TEXT"),
             ("inboxes", "imap_host", "TEXT"),
-            ("campaigns", "postal_address", "TEXT"),
             ("campaigns", "sender_name", "TEXT"),
             ("campaigns", "last_discovered_at", "TIMESTAMP")
         ]:

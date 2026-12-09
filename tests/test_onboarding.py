@@ -1,4 +1,4 @@
-"""Onboarding a second company: its own inbox, address and reply mailbox, and discovery that repeats."""
+"""Onboarding a second company: its own inbox and reply mailbox, and discovery that repeats."""
 import asyncio
 import tempfile
 from pathlib import Path
@@ -28,7 +28,7 @@ async def one(sql, args=()):
 
 async def run_checks():
     await database.init_db()
-    settings.postal_address, settings.imap_host, settings.imap_user, settings.imap_password = "Owner St", "", "", ""
+    settings.postal_address, settings.imap_host, settings.imap_user, settings.imap_password = "", "", "", ""
     inbox = (await one(
         "INSERT INTO inboxes (email, display_name, provider, smtp_host, smtp_port, smtp_user, smtp_password) "
         "VALUES ('ana@tryacme.test', 'Ana Ruiz', 'google', 'smtp.gmail.com', 587, 'ana@tryacme.test', 'pw')"))["lastrowid"]
@@ -36,8 +36,8 @@ async def run_checks():
     analysis = {"value_proposition": "v", "product_name": "Acme",
                 "target_icps": [{"campaign_name": "A", "icp_query": "a"}, {"campaign_name": "B", "icp_query": "b"}]}
     with patch.object(campaigns, "analyze_my_product", new=AsyncMock(return_value=analysis)):
-        # Automatic sending needs the company's own inbox and postal address.
-        for bad in ({}, {"inbox_id": inbox}, {"postal_address": "1 Acme Way"}, {"inbox_id": 999, "postal_address": "x"}):
+        # Automatic sending needs the company's own inbox.
+        for bad in ({}, {"inbox_id": 999}):
             try:
                 await campaigns.launch_autopilot(
                     campaigns.AutopilotRequest(url="https://acme.test", auto_send=True, **bad), BackgroundTasks())
@@ -45,24 +45,24 @@ async def run_checks():
             except HTTPException as exc:
                 assert exc.status_code == 400
         made = await campaigns.launch_autopilot(campaigns.AutopilotRequest(
-            url="https://acme.test", auto_send=True, inbox_id=inbox, postal_address="1 Acme Way"), BackgroundTasks())
+            url="https://acme.test", auto_send=True, inbox_id=inbox), BackgroundTasks())
         manual = await campaigns.launch_autopilot(
             campaigns.AutopilotRequest(url="https://acme.test"), BackgroundTasks())
 
     first = made["campaigns_created"][0]["id"]
     row = await one("SELECT * FROM campaigns WHERE id = ?", (first,))
-    assert (row["auto_send"], row["inbox_id"], row["postal_address"], row["sender_name"], row["booking_url"]) \
-        == (1, inbox, "1 Acme Way", "Ana", ""), row
+    assert (row["auto_send"], row["inbox_id"], row["sender_name"], row["booking_url"]) \
+        == (1, inbox, "Ana", ""), row
     off = await one("SELECT auto_send FROM campaigns WHERE id = ?", (manual["campaigns_created"][0]["id"],))
     assert off["auto_send"] == 0, "an unchecked box must not auto-send"
 
-    # The footer carries the company's address, not the owner's.
+    # With no address set, the footer is the opt-out line alone.
     lead = (await one("INSERT INTO leads (campaign_id, email) VALUES (?, 'p@x.test')", (first,)))["lastrowid"]
     with patch.object(sequencer, "_send_via_smtp", new=AsyncMock(return_value="<m@x>")) as smtp:
         box = await sequencer.get_next_available_inbox(first)
         await sequencer.send_single_email(box, "p@x.test", "s", "b", lead_id=lead)
     body = smtp.await_args.args[3]
-    assert "1 Acme Way" in body and "Owner St" not in body, body
+    assert body.rstrip().endswith(settings.opt_out_line.strip()), body
 
     # The connected inbox is the reply path, so first emails go out without a server-wide mailbox.
     await one("UPDATE campaigns SET status = 'ready' WHERE id = ?", (first,))

@@ -117,7 +117,8 @@ async def update_settings(req: SettingsUpdate):
         val = getattr(req, field)
         if val is None:
             continue
-        if isinstance(val, str) and ("••" in val or val == ""):
+        # A blank field keeps the saved value, except the postal address, which can be removed.
+        if isinstance(val, str) and ("••" in val or (val == "" and field != "postal_address")):
             continue
         setattr(settings, field, val)
         updates[field] = str(val)

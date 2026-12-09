@@ -92,6 +92,13 @@ async def run_checks():
         await scheduler._discovery
         assert await scheduler.top_up_discovery() is None
     assert discover.await_count == 1
+
+    # A saved postal address can be removed.
+    from app.api.settings import SettingsUpdate, update_settings
+    await update_settings(SettingsUpdate(postal_address="1 Old St"))
+    await update_settings(SettingsUpdate(postal_address=""))
+    assert settings.postal_address == ""
+    assert (await one("SELECT value FROM app_settings WHERE key = 'postal_address'"))["value"] == ""
     print("ALL CHECKS PASSED!")
 
 
